@@ -1,17 +1,41 @@
 from __future__ import annotations
 
+import json
+import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
+from eth_account import Account
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 from web3 import AsyncHTTPProvider, AsyncWeb3
 
-from app.api.schemas import NetworkName
+from app.api.schemas import (
+    DeploymentRequest,
+    DeploymentResponse,
+    DeploymentStatus,
+    DeploymentStatusEvent,
+    GasEstimateRequest,
+    GasEstimateResponse,
+    NetworkName,
+)
 from app.core.config import Settings
+from app.core.exceptions import DeploymentError
+from app.models.deployment import DeploymentEvent, DeploymentRecord
+from app.services.status import DeploymentStatusBroker
+from app.services.verifier import EtherscanVerifier
 
 
 @dataclass(frozen=True, slots=True)
 class NetworkConfig:
     chain_id: int
     rpc_url: str
+
+
+def buffered_gas_limit(node_estimate: int, bytecode: str, constructor_args: list[Any]) -> int:
+    del bytecode, constructor_args
+    return max(int(node_estimate * 1.15), node_estimate + 25_000)
 
 
 class Web3ConnectionPool:
@@ -32,9 +56,201 @@ class Web3ConnectionPool:
         client = self._clients.get(network)
         if client is None:
             config = self.network_config(network)
-            client = AsyncWeb3(AsyncHTTPProvider(config.rpc_url))
+            client = AsyncWeb3(AsyncHTTPProvider(config.rpc_url, request_kwargs={"timeout": 30}))
             self._clients[network] = client
         return client
 
     async def close(self) -> None:
         self._clients.clear()
+
+
+class DeploymentService:
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        settings: Settings,
+        connection_pool: Web3ConnectionPool,
+        status_broker: DeploymentStatusBroker,
+        verifier: EtherscanVerifier,
+    ) -> None:
+        self._session = session
+        self._settings = settings
+        self._connection_pool = connection_pool
+        self._status_broker = status_broker
+        self._verifier = verifier
+
+    async def list_deployments(
+        self,
+        *,
+        network: NetworkName | None = None,
+        status: DeploymentStatus | None = None,
+    ) -> list[DeploymentRecord]:
+        query = select(DeploymentRecord).order_by(DeploymentRecord.created_at.desc())
+        if network is not None:
+            query = query.where(DeploymentRecord.network == network.value)
+        if status is not None:
+            query = query.where(DeploymentRecord.status == status.value)
+        result = await self._session.execute(query)
+        return list(result.scalars().all())
+
+    async def get_deployment(self, deployment_id: uuid.UUID) -> DeploymentRecord | None:
+        return await self._session.get(DeploymentRecord, deployment_id)
+
+    async def estimate_gas(self, request: GasEstimateRequest) -> GasEstimateResponse:
+        client = await self._connection_pool.get_client(request.network)
+        config = self._connection_pool.network_config(request.network)
+        account = Account.from_key(self._settings.deployer_private_key)
+        nonce = await client.eth.get_transaction_count(account.address)
+        contract = client.eth.contract(abi=request.abi, bytecode=request.bytecode)
+        transaction = await contract.constructor(*request.constructor_args).build_transaction(
+            {
+                "from": account.address,
+                "nonce": nonce,
+                "chainId": config.chain_id,
+            }
+        )
+
+        node_estimate = await client.eth.estimate_gas(transaction)
+        gas_limit = buffered_gas_limit(node_estimate, request.bytecode, request.constructor_args)
+        gas_price = int(await client.eth.gas_price)
+        latest_block = await client.eth.get_block("latest")
+        base_fee = int(latest_block.get("baseFeePerGas", gas_price))
+
+        return GasEstimateResponse(
+            network=request.network,
+            base_fee_wei=base_fee,
+            gas_price_wei=gas_price,
+            gas_limit=gas_limit,
+            max_total_cost_wei=gas_limit * gas_price,
+            confidence="medium",
+        )
+
+    async def deploy_contract(self, request: DeploymentRequest, actor: str) -> DeploymentResponse:
+        record = DeploymentRecord(
+            id=uuid.uuid4(),
+            contract_name=request.contract_name,
+            network=request.network.value,
+            source_hash=str(abs(hash(request.source_code))),
+            compiler_version=request.compiler_version,
+            requested_by=actor,
+            abi=request.abi,
+            bytecode=request.bytecode,
+            constructor_args=request.constructor_args,
+            metadata=request.metadata,
+            rollback_plan=request.rollback_plan.model_dump() if request.rollback_plan else None,
+            status="queued",
+        )
+        self._session.add(record)
+        await self._session.flush()
+        await self._record_event(record, DeploymentStatus.queued, "Deployment queued")
+
+        gas_estimate = await self.estimate_gas(
+            GasEstimateRequest(
+                network=request.network,
+                abi=request.abi,
+                bytecode=request.bytecode,
+                constructor_args=request.constructor_args,
+            )
+        )
+        record.gas_estimate = gas_estimate.gas_limit
+        record.status = "deploying"
+        await self._record_event(record, DeploymentStatus.deploying, "Broadcasting deployment transaction")
+
+        client = await self._connection_pool.get_client(request.network)
+        config = self._connection_pool.network_config(request.network)
+        account = Account.from_key(self._settings.deployer_private_key)
+        contract = client.eth.contract(abi=request.abi, bytecode=request.bytecode)
+        nonce = await client.eth.get_transaction_count(account.address)
+        transaction = await contract.constructor(*request.constructor_args).build_transaction(
+            {
+                "from": account.address,
+                "nonce": nonce,
+                "chainId": config.chain_id,
+                "gas": gas_estimate.gas_limit,
+                "gasPrice": gas_estimate.gas_price_wei,
+            }
+        )
+
+        signed_transaction = account.sign_transaction(transaction)
+        tx_hash = await client.eth.send_raw_transaction(signed_transaction.raw_transaction)
+        record.transaction_hash = tx_hash.hex()
+
+        receipt = await client.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+        if int(receipt["status"]) != 1:
+            record.status = "failed"
+            record.error_message = "Deployment transaction reverted"
+            await self._record_event(record, DeploymentStatus.failed, "Deployment transaction reverted")
+            await self._session.commit()
+            raise DeploymentError("Deployment transaction reverted", context={"tx_hash": tx_hash.hex()})
+
+        record.status = "succeeded"
+        record.contract_address = receipt["contractAddress"]
+        record.gas_used = int(receipt["gasUsed"])
+
+        if request.verify_after_deploy:
+            record.status = "verifying"
+            await self._record_event(record, DeploymentStatus.verifying, "Submitting explorer verification request")
+            record.verified = await self._verifier.verify_contract(
+                network=request.network,
+                contract_address=record.contract_address,
+                source_code=request.source_code,
+                contract_name=request.contract_name,
+                compiler_version=request.compiler_version,
+            )
+            record.status = "succeeded"
+
+        await self._record_event(record, DeploymentStatus.succeeded, "Deployment completed successfully")
+        await self._session.commit()
+        return self._to_response(record, request.network)
+
+    async def _record_event(
+        self,
+        record: DeploymentRecord,
+        status: DeploymentStatus,
+        detail: str,
+    ) -> None:
+        event = DeploymentEvent(
+            id=uuid.uuid4(),
+            deployment_id=record.id,
+            status=status.value,
+            detail=detail,
+            payload={
+                "transaction_hash": record.transaction_hash,
+                "contract_address": record.contract_address,
+                "gas_used": record.gas_used,
+            },
+        )
+        self._session.add(event)
+        await self._session.flush()
+        await self._status_broker.publish(
+            DeploymentStatusEvent(
+                deployment_id=record.id,
+                status=status,
+                detail=detail,
+                timestamp=datetime.now(timezone.utc),
+                transaction_hash=record.transaction_hash,
+                contract_address=record.contract_address,
+                gas_used=record.gas_used,
+            )
+        )
+
+    def _to_response(self, record: DeploymentRecord, network: NetworkName) -> DeploymentResponse:
+        explorer_url = None
+        if record.contract_address:
+            explorer_url = self._verifier.explorer_url(network, record.contract_address)
+
+        return DeploymentResponse(
+            deployment_id=record.id,
+            network=network,
+            contract_name=record.contract_name,
+            status=DeploymentStatus(record.status),
+            transaction_hash=record.transaction_hash,
+            contract_address=record.contract_address,
+            gas_estimate=record.gas_estimate,
+            gas_used=record.gas_used,
+            verified=record.verified,
+            rollback_tx_hash=record.rollback_tx_hash,
+            explorer_url=explorer_url,
+            created_at=record.created_at,
+        )
