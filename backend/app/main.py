@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from app.api.contracts import router as contracts_router
 from app.api.deployments import router as deployments_router
 from app.api.health import router as health_router
+from app.api.websocket import router as websocket_router
 from app.core.config import get_settings
 from app.core.exceptions import ChainDeployError
 from app.core.logging import configure_logging
@@ -39,6 +40,7 @@ app.add_middleware(
 app.include_router(health_router, prefix=settings.api_prefix, tags=["health"])
 app.include_router(contracts_router, prefix=settings.api_prefix, tags=["contracts"])
 app.include_router(deployments_router, prefix=settings.api_prefix, tags=["deployments"])
+app.include_router(websocket_router, tags=["websocket"])
 
 
 @app.exception_handler(ChainDeployError)
