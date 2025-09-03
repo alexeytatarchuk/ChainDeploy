@@ -19,10 +19,13 @@ from app.api.schemas import (
     GasEstimateRequest,
     GasEstimateResponse,
     NetworkName,
+    RollbackRequest,
 )
 from app.core.config import Settings
-from app.core.exceptions import DeploymentError
+from app.core.exceptions import DeploymentError, ValidationError
+from app.models.audit import AuditLogEntry
 from app.models.deployment import DeploymentEvent, DeploymentRecord
+from app.services import metrics
 from app.services.status import DeploymentStatusBroker
 from app.services.verifier import EtherscanVerifier
 
@@ -143,66 +146,133 @@ class DeploymentService:
         )
         self._session.add(record)
         await self._session.flush()
+        metrics.deployment_started(request.network.value)
         await self._record_event(record, DeploymentStatus.queued, "Deployment queued")
+        await self._audit("deployment.requested", actor, "deployment", str(record.id), request.model_dump())
 
-        gas_estimate = await self.estimate_gas(
-            GasEstimateRequest(
-                network=request.network,
-                abi=request.abi,
-                bytecode=request.bytecode,
-                constructor_args=request.constructor_args,
+        try:
+            gas_estimate = await self.estimate_gas(
+                GasEstimateRequest(
+                    network=request.network,
+                    abi=request.abi,
+                    bytecode=request.bytecode,
+                    constructor_args=request.constructor_args,
+                )
             )
-        )
-        record.gas_estimate = gas_estimate.gas_limit
-        record.status = "deploying"
-        await self._record_event(record, DeploymentStatus.deploying, "Broadcasting deployment transaction")
+            record.gas_estimate = gas_estimate.gas_limit
+            record.status = "deploying"
+            await self._record_event(record, DeploymentStatus.deploying, "Broadcasting deployment transaction")
 
-        client = await self._connection_pool.get_client(request.network)
-        config = self._connection_pool.network_config(request.network)
-        account = Account.from_key(self._settings.deployer_private_key)
-        contract = client.eth.contract(abi=request.abi, bytecode=request.bytecode)
-        nonce = await client.eth.get_transaction_count(account.address)
-        transaction = await contract.constructor(*request.constructor_args).build_transaction(
-            {
-                "from": account.address,
-                "nonce": nonce,
-                "chainId": config.chain_id,
-                "gas": gas_estimate.gas_limit,
-                "gasPrice": gas_estimate.gas_price_wei,
-            }
-        )
-
-        signed_transaction = account.sign_transaction(transaction)
-        tx_hash = await client.eth.send_raw_transaction(signed_transaction.raw_transaction)
-        record.transaction_hash = tx_hash.hex()
-
-        receipt = await client.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
-        if int(receipt["status"]) != 1:
-            record.status = "failed"
-            record.error_message = "Deployment transaction reverted"
-            await self._record_event(record, DeploymentStatus.failed, "Deployment transaction reverted")
-            await self._session.commit()
-            raise DeploymentError("Deployment transaction reverted", context={"tx_hash": tx_hash.hex()})
-
-        record.status = "succeeded"
-        record.contract_address = receipt["contractAddress"]
-        record.gas_used = int(receipt["gasUsed"])
-
-        if request.verify_after_deploy:
-            record.status = "verifying"
-            await self._record_event(record, DeploymentStatus.verifying, "Submitting explorer verification request")
-            record.verified = await self._verifier.verify_contract(
-                network=request.network,
-                contract_address=record.contract_address,
-                source_code=request.source_code,
-                contract_name=request.contract_name,
-                compiler_version=request.compiler_version,
+            client = await self._connection_pool.get_client(request.network)
+            config = self._connection_pool.network_config(request.network)
+            account = Account.from_key(self._settings.deployer_private_key)
+            contract = client.eth.contract(abi=request.abi, bytecode=request.bytecode)
+            nonce = await client.eth.get_transaction_count(account.address)
+            transaction = await contract.constructor(*request.constructor_args).build_transaction(
+                {
+                    "from": account.address,
+                    "nonce": nonce,
+                    "chainId": config.chain_id,
+                    "gas": gas_estimate.gas_limit,
+                    "gasPrice": gas_estimate.gas_price_wei,
+                }
             )
+
+            signed_transaction = account.sign_transaction(transaction)
+            tx_hash = await client.eth.send_raw_transaction(signed_transaction.raw_transaction)
+            record.transaction_hash = tx_hash.hex()
+
+            receipt = await client.eth.wait_for_transaction_receipt(tx_hash, timeout=180)
+            if int(receipt["status"]) != 1:
+                raise DeploymentError("Deployment transaction reverted", context={"tx_hash": tx_hash.hex()})
+
             record.status = "succeeded"
+            record.contract_address = receipt["contractAddress"]
+            record.gas_used = int(receipt["gasUsed"])
 
-        await self._record_event(record, DeploymentStatus.succeeded, "Deployment completed successfully")
+            if request.verify_after_deploy:
+                record.status = "verifying"
+                await self._record_event(
+                    record,
+                    DeploymentStatus.verifying,
+                    "Submitting explorer verification request",
+                )
+                record.verified = await self._verifier.verify_contract(
+                    network=request.network,
+                    contract_address=record.contract_address,
+                    source_code=request.source_code,
+                    contract_name=request.contract_name,
+                    compiler_version=request.compiler_version,
+                )
+                record.status = "succeeded"
+
+            await self._record_event(record, DeploymentStatus.succeeded, "Deployment completed successfully")
+            await self._audit(
+                "deployment.succeeded",
+                actor,
+                "deployment",
+                str(record.id),
+                {"network": request.network.value, "transaction_hash": record.transaction_hash},
+            )
+            await self._session.commit()
+            metrics.deployment_finished(request.network.value, "succeeded", record.gas_used, request.contract_name)
+            return self._to_response(record, request.network)
+        except Exception as exc:
+            record.status = "failed"
+            record.error_message = str(exc)
+            await self._record_event(record, DeploymentStatus.failed, "Deployment failed")
+            await self._audit(
+                "deployment.failed",
+                actor,
+                "deployment",
+                str(record.id),
+                {"error": str(exc)},
+            )
+            await self._session.commit()
+            metrics.deployment_finished(request.network.value, "failed", None, request.contract_name)
+            raise
+
+    async def rollback_deployment(
+        self,
+        deployment_id: uuid.UUID,
+        request: RollbackRequest,
+        actor: str,
+    ) -> DeploymentResponse:
+        record = await self._session.get(DeploymentRecord, deployment_id)
+        if record is None:
+            raise ValidationError("Unknown deployment identifier")
+        if record.status not in {"failed", "succeeded"}:
+            raise ValidationError("Rollback is only supported for failed or succeeded deployments")
+
+        rollback_plan = request.override_plan.model_dump() if request.override_plan else record.rollback_plan
+        if rollback_plan and rollback_plan.get("target_address") and rollback_plan.get("call_data"):
+            client = await self._connection_pool.get_client(NetworkName(record.network))
+            account = Account.from_key(self._settings.deployer_private_key)
+            nonce = await client.eth.get_transaction_count(account.address)
+            transaction = {
+                "to": rollback_plan["target_address"],
+                "data": rollback_plan["call_data"],
+                "value": int(rollback_plan.get("value_wei", 0)),
+                "nonce": nonce,
+                "chainId": self._connection_pool.network_config(NetworkName(record.network)).chain_id,
+                "gasPrice": int(await client.eth.gas_price),
+            }
+            transaction["gas"] = int(await client.eth.estimate_gas({"from": account.address, **transaction}) * 1.15)
+            signed_transaction = account.sign_transaction(transaction)
+            rollback_hash = await client.eth.send_raw_transaction(signed_transaction.raw_transaction)
+            record.rollback_tx_hash = rollback_hash.hex()
+
+        record.status = "rolled_back"
+        await self._record_event(record, DeploymentStatus.rolled_back, request.reason)
+        await self._audit(
+            "deployment.rollback",
+            actor,
+            "deployment",
+            str(record.id),
+            {"reason": request.reason, "operator_notes": request.operator_notes},
+        )
         await self._session.commit()
-        return self._to_response(record, request.network)
+        return self._to_response(record, NetworkName(record.network))
 
     async def _record_event(
         self,
@@ -234,6 +304,27 @@ class DeploymentService:
                 gas_used=record.gas_used,
             )
         )
+
+    async def _audit(
+        self,
+        action: str,
+        actor: str,
+        subject_type: str,
+        subject_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        self._session.add(
+            AuditLogEntry(
+                id=uuid.uuid4(),
+                actor=actor,
+                action=action,
+                subject_type=subject_type,
+                subject_id=subject_id,
+                detail=action.replace(".", " "),
+                payload=json.loads(json.dumps(payload, default=str)),
+            )
+        )
+        await self._session.flush()
 
     def _to_response(self, record: DeploymentRecord, network: NetworkName) -> DeploymentResponse:
         explorer_url = None
