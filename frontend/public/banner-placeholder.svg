@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" role="img" aria-labelledby="title desc">
+  <title id="title">ChainDeploy banner placeholder</title>
+  <desc id="desc">Abstract banner with layered gradients and platform title.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#07111c" />
+      <stop offset="50%" stop-color="#0f2538" />
+      <stop offset="100%" stop-color="#1f4c4d" />
+    </linearGradient>
+  </defs>
+  <rect width="1280" height="320" fill="url(#bg)" />
+  <circle cx="280" cy="120" r="160" fill="rgba(88,247,197,0.15)" />
+  <circle cx="1020" cy="220" r="180" fill="rgba(255,179,71,0.12)" />
+  <text x="80" y="170" fill="#EAF6FF" font-family="Space Grotesk, sans-serif" font-size="72" font-weight="700">
+    ChainDeploy
+  </text>
+  <text x="84" y="214" fill="#8DB6C7" font-family="IBM Plex Mono, monospace" font-size="22">
+    Smart contract deployment orchestration for EVM networks
+  </text>
+</svg>
