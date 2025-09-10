@@ -1,4 +1,10 @@
+import { useState } from "react";
+
+import { ContractUploader } from "./components/ContractUploader";
+
 function App() {
+  const [artifactId, setArtifactId] = useState<string | null>(null);
+
   return (
     <div className="app-shell">
       <section className="hero">
@@ -11,8 +17,8 @@ function App() {
           </p>
           <div className="status-grid">
             <div className="status-tile">
-              <div className="muted">Supported networks</div>
-              <div className="mono">Ethereum, Polygon, BSC</div>
+              <div className="muted">Last stored artifact</div>
+              <div className="mono">{artifactId ?? "No upload yet"}</div>
             </div>
             <div className="status-tile">
               <div className="muted">Deployment posture</div>
@@ -25,8 +31,13 @@ function App() {
           </div>
         </div>
         <div className="panel wallet-card">
-          <h2>Dashboard Skeleton</h2>
-          <p className="muted">Frontend foundation prepared for artifact upload, release tracking, and live telemetry.</p>
+          <h2>Release Console</h2>
+          <p className="muted">Artifact intake is now live for Solidity source uploads.</p>
+        </div>
+      </section>
+      <section className="layout-grid">
+        <div className="stack">
+          <ContractUploader onUploaded={setArtifactId} />
         </div>
       </section>
     </div>
