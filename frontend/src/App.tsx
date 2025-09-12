@@ -1,9 +1,24 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
+import { listDeployments } from "./api/client";
 import { ContractUploader } from "./components/ContractUploader";
+import { DeploymentHistoryTable } from "./components/DeploymentHistoryTable";
+import type { DeploymentRecord, DeploymentStatus, NetworkName } from "./types";
 
 function App() {
   const [artifactId, setArtifactId] = useState<string | null>(null);
+  const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
+  const [filters, setFilters] = useState<{ network: NetworkName | "all"; status: DeploymentStatus | "all" }>({
+    network: "all",
+    status: "all"
+  });
+
+  useEffect(() => {
+    void listDeployments({
+      network: filters.network === "all" ? undefined : filters.network,
+      status: filters.status === "all" ? undefined : filters.status
+    }).then((response) => setDeployments(response.items));
+  }, [filters]);
 
   return (
     <div className="app-shell">
@@ -21,8 +36,8 @@ function App() {
               <div className="mono">{artifactId ?? "No upload yet"}</div>
             </div>
             <div className="status-tile">
-              <div className="muted">Deployment posture</div>
-              <div className="mono">Policy-driven</div>
+              <div className="muted">Tracked deployments</div>
+              <div className="mono">{deployments.length}</div>
             </div>
             <div className="status-tile">
               <div className="muted">Telemetry</div>
@@ -32,12 +47,18 @@ function App() {
         </div>
         <div className="panel wallet-card">
           <h2>Release Console</h2>
-          <p className="muted">Artifact intake is now live for Solidity source uploads.</p>
+          <p className="muted">Artifact intake and release history are both available from the dashboard.</p>
         </div>
       </section>
       <section className="layout-grid">
         <div className="stack">
           <ContractUploader onUploaded={setArtifactId} />
+          <DeploymentHistoryTable
+            deployments={deployments}
+            filters={filters}
+            onFilterChange={setFilters}
+            onSelectDeployment={() => undefined}
+          />
         </div>
       </section>
     </div>
