@@ -3,15 +3,19 @@ import { useEffect, useState } from "react";
 import { listDeployments } from "./api/client";
 import { ContractUploader } from "./components/ContractUploader";
 import { DeploymentHistoryTable } from "./components/DeploymentHistoryTable";
+import { DeploymentStatusFeed } from "./components/DeploymentStatusFeed";
+import { useDeploymentFeed } from "./hooks/useDeploymentFeed";
 import type { DeploymentRecord, DeploymentStatus, NetworkName } from "./types";
 
 function App() {
   const [artifactId, setArtifactId] = useState<string | null>(null);
   const [deployments, setDeployments] = useState<DeploymentRecord[]>([]);
+  const [selectedDeploymentId, setSelectedDeploymentId] = useState<string | null>(null);
   const [filters, setFilters] = useState<{ network: NetworkName | "all"; status: DeploymentStatus | "all" }>({
     network: "all",
     status: "all"
   });
+  const events = useDeploymentFeed(selectedDeploymentId);
 
   useEffect(() => {
     void listDeployments({
@@ -40,14 +44,16 @@ function App() {
               <div className="mono">{deployments.length}</div>
             </div>
             <div className="status-tile">
-              <div className="muted">Telemetry</div>
-              <div className="mono">Prometheus + Grafana</div>
+              <div className="muted">Live feed</div>
+              <div className="mono">{selectedDeploymentId ?? "Select a deployment"}</div>
             </div>
           </div>
         </div>
         <div className="panel wallet-card">
           <h2>Release Console</h2>
-          <p className="muted">Artifact intake and release history are both available from the dashboard.</p>
+          <p className="muted">
+            Artifact intake, release history, network selection, and live status are available from one surface.
+          </p>
         </div>
       </section>
       <section className="layout-grid">
@@ -57,8 +63,11 @@ function App() {
             deployments={deployments}
             filters={filters}
             onFilterChange={setFilters}
-            onSelectDeployment={() => undefined}
+            onSelectDeployment={setSelectedDeploymentId}
           />
+        </div>
+        <div className="stack">
+          <DeploymentStatusFeed events={events} />
         </div>
       </section>
     </div>
