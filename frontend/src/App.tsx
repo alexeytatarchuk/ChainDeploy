@@ -4,6 +4,7 @@ import { listDeployments } from "./api/client";
 import { ContractUploader } from "./components/ContractUploader";
 import { DeploymentHistoryTable } from "./components/DeploymentHistoryTable";
 import { DeploymentStatusFeed } from "./components/DeploymentStatusFeed";
+import { GasEstimatorCard } from "./components/GasEstimatorCard";
 import { useDeploymentFeed } from "./hooks/useDeploymentFeed";
 import type { DeploymentRecord, DeploymentStatus, NetworkName } from "./types";
 
@@ -31,8 +32,8 @@ function App() {
           <div className="eyebrow mono">Continuous Delivery for Smart Contracts</div>
           <h1>Ship contracts with release discipline.</h1>
           <p>
-            ChainDeploy provides a typed release surface for EVM deployments, with provenance, auditability,
-            and observability designed into the control plane.
+            ChainDeploy gives engineering teams a typed release control plane for EVM contracts, including
+            artifact provenance, release policy, rollback hooks, and operational visibility.
           </p>
           <div className="status-grid">
             <div className="status-tile">
@@ -50,10 +51,9 @@ function App() {
           </div>
         </div>
         <div className="panel wallet-card">
-          <h2>Release Console</h2>
-          <p className="muted">
-            Artifact intake, release history, network selection, and live status are available from one surface.
-          </p>
+          <div className="eyebrow mono">Release Operator</div>
+          <h2>Wallet Integration Pending</h2>
+          <p className="muted">Gas estimation and network selection are live. Browser wallet connectivity lands next.</p>
         </div>
       </section>
       <section className="layout-grid">
@@ -68,6 +68,7 @@ function App() {
         </div>
         <div className="stack">
           <DeploymentStatusFeed events={events} />
+          <GasEstimatorCard />
         </div>
       </section>
     </div>
