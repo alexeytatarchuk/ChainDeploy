@@ -1,0 +1,58 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chaindeploy-backend
+  labels:
+    app: chaindeploy-backend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: chaindeploy-backend
+  template:
+    metadata:
+      labels:
+        app: chaindeploy-backend
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: /metrics
+        prometheus.io/port: "8000"
+    spec:
+      containers:
+        - name: backend
+          image: ghcr.io/example/chaindeploy-backend:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - secretRef:
+                name: chaindeploy-secrets
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+          livenessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: 8000
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chaindeploy-frontend
+  labels:
+    app: chaindeploy-frontend
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: chaindeploy-frontend
+  template:
+    metadata:
+      labels:
+        app: chaindeploy-frontend
+    spec:
+      containers:
+        - name: frontend
+          image: ghcr.io/example/chaindeploy-frontend:latest
+          ports:
+            - containerPort: 80
