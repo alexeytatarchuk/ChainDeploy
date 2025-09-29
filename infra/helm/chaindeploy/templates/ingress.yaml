@@ -1,0 +1,23 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: chaindeploy
+spec:
+  rules:
+    - host: chaindeploy.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: chaindeploy-frontend
+                port:
+                  number: {{ .Values.frontend.servicePort }}
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: chaindeploy-backend
+                port:
+                  number: {{ .Values.backend.servicePort }}

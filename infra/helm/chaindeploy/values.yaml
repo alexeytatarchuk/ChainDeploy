@@ -1,0 +1,22 @@
+namespace: chaindeploy
+
+backend:
+  image:
+    repository: ghcr.io/example/chaindeploy-backend
+    tag: latest
+  replicaCount: 2
+  servicePort: 80
+  containerPort: 8000
+
+frontend:
+  image:
+    repository: ghcr.io/example/chaindeploy-frontend
+    tag: latest
+  replicaCount: 2
+  servicePort: 80
+  containerPort: 80
+
+secrets:
+  databaseUrl: postgresql+asyncpg://chaindeploy:change-me@postgres:5432/chaindeploy
+  redisUrl: redis://redis:6379/0
+  deployerPrivateKey: 0xREPLACE_WITH_PRIVATE_KEY
