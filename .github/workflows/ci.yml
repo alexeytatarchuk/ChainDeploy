@@ -3,6 +3,8 @@ name: ci
 on:
   pull_request:
     branches: [main]
+  push:
+    branches: [main]
 
 jobs:
   backend:
@@ -44,3 +46,20 @@ jobs:
       - run: npm install
       - run: npm run compile
       - run: npm run test
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend, contracts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - run: |
+          helm upgrade --install chaindeploy infra/helm/chaindeploy \
+            --namespace chaindeploy \
+            --create-namespace \
+            --set backend.image.tag=${GITHUB_SHA} \
+            --set frontend.image.tag=${GITHUB_SHA}
