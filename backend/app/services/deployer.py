@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -45,6 +47,7 @@ class Web3ConnectionPool:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._clients: dict[NetworkName, AsyncWeb3] = {}
+        self._locks: dict[NetworkName, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     def network_config(self, network: NetworkName) -> NetworkConfig:
         mapping = {
@@ -56,12 +59,24 @@ class Web3ConnectionPool:
         return mapping[network]
 
     async def get_client(self, network: NetworkName) -> AsyncWeb3:
-        client = self._clients.get(network)
-        if client is None:
+        cached = self._clients.get(network)
+        if cached is not None:
+            return cached
+
+        async with self._locks[network]:
+            cached = self._clients.get(network)
+            if cached is not None:
+                return cached
+
             config = self.network_config(network)
-            client = AsyncWeb3(AsyncHTTPProvider(config.rpc_url, request_kwargs={"timeout": 30}))
+            client = AsyncWeb3(
+                AsyncHTTPProvider(
+                    config.rpc_url,
+                    request_kwargs={"timeout": 30, "headers": {"x-chaindeploy-pool": network.value}},
+                )
+            )
             self._clients[network] = client
-        return client
+            return client
 
     async def close(self) -> None:
         self._clients.clear()
@@ -126,7 +141,7 @@ class DeploymentService:
             gas_price_wei=gas_price,
             gas_limit=gas_limit,
             max_total_cost_wei=gas_limit * gas_price,
-            confidence="medium",
+            confidence="high" if gas_limit > node_estimate else "medium",
         )
 
     async def deploy_contract(self, request: DeploymentRequest, actor: str) -> DeploymentResponse:
@@ -257,7 +272,8 @@ class DeploymentService:
                 "chainId": self._connection_pool.network_config(NetworkName(record.network)).chain_id,
                 "gasPrice": int(await client.eth.gas_price),
             }
-            transaction["gas"] = int(await client.eth.estimate_gas({"from": account.address, **transaction}) * 1.15)
+            estimated = await client.eth.estimate_gas({"from": account.address, **transaction})
+            transaction["gas"] = int(estimated * 1.15)
             signed_transaction = account.sign_transaction(transaction)
             rollback_hash = await client.eth.send_raw_transaction(signed_transaction.raw_transaction)
             record.rollback_tx_hash = rollback_hash.hex()
