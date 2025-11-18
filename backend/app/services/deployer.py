@@ -39,8 +39,12 @@ class NetworkConfig:
 
 
 def buffered_gas_limit(node_estimate: int, bytecode: str, constructor_args: list[Any]) -> int:
-    del bytecode, constructor_args
-    return max(int(node_estimate * 1.15), node_estimate + 25_000)
+    normalized_bytecode = bytecode[2:] if bytecode.startswith("0x") else bytecode
+    bytecode_cost_floor = max((len(normalized_bytecode) // 2) * 16, 250_000)
+    constructor_weight = max(len(json.dumps(constructor_args, default=str)), 1)
+    complexity_multiplier = min(1.9, 1.0 + constructor_weight / 4096)
+    conservative_estimate = int(max(node_estimate, bytecode_cost_floor) * complexity_multiplier)
+    return int(max(conservative_estimate, node_estimate + 35_000) * 1.20)
 
 
 class Web3ConnectionPool:
